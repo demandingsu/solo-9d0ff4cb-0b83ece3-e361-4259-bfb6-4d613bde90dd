@@ -22,7 +22,12 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from .schemas import RecoverResponse
-from .zip_recovery import DEFAULT_CHUNK_SIZE, recover_package
+from .zip_recovery import (
+    DEFAULT_CHUNK_SIZE,
+    ResumeOffsetMismatch,
+    recover_package,
+    resume_package,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 APP_DIR = Path(__file__).resolve().parent
@@ -46,7 +51,11 @@ app = FastAPI(
         "- 截断/无法定界时停止扫描并报告字节偏移；\n"
         "- 预期页重名时（即使一份完好）一律进入补扫清单；\n"
         "- 仅把唯一匹配且校验通过的预期页流式装入新 ZIP；\n"
-        "- 分块流式处理，内存不随单页大小增长。\n\n"
+        "- 分块流式处理，内存不随单页大小增长；\n"
+        "- **断电尾段续传**：`POST /api/recover/resume` 提交旧任务号、"
+        "起始偏移（须等于旧原包字节数）与新尾段，沿用旧预期页，"
+        "结果与“旧包+尾段拼接整包”恢复完全一致；旧任务报告与旧恢复包"
+        "始终按原链接保留。\n\n"
         "**演示样例**见 `/samples/`（good_scan.zip、truncated_scan.zip、"
         "duplicate_names.zip、bad_crc.zip、no_central_dir.zip），"
         "预期页名见 `/samples/expected_pages.json`。"
@@ -171,6 +180,27 @@ LANDING_HTML = """<!doctype html>
   </div>
 
   <div class="card">
+    <h2>🔗 断电尾段续传（<code>POST /api/recover/resume</code>）</h2>
+    <p>尾段补传到机房后无需重传整包、也无需重验前面的完整页：提交
+       <b>旧任务号 <code>job_id</code></b>、<b>起始字节偏移 <code>offset</code></b>
+       （必须恰好等于旧原包字节数，不是 <code>stop_offset</code>）和新尾段
+       <code>tail</code>，服务沿用旧任务的预期页名，只从旧停止边界续扫，
+       结果与「旧包 + 尾段」拼接整包恢复完全一致，并返回<b>新任务号与新下载地址</b>。</p>
+    <pre>curl -sS -X POST http://localhost:8000/api/recover/resume \\
+  -F "job_id=&lt;old_job_id&gt;" \\
+  -F "offset=169618" \\
+  -F "tail=@tail-segment.bin;type=application/octet-stream"</pre>
+    <ul>
+      <li>支持旧包截在<b>条目头</b>（签名/固定字段/文件名）或<b>条目正文</b>；输入画像不变（未加密、头带 CRC32/尺寸、非 ZIP64、Stored/Deflate）。</li>
+      <li>偏移与旧原包字节数不符 → <span class="tag bad">400 拒绝</span>；旧任务不存在 → 404。</li>
+      <li>尾段中出现<b>另一条同名记录</b>时，原先找回的页自动改为 <code>duplicate_name</code> 补扫——即使后一条正文仍截断。</li>
+      <li>续扫不重读旧包已验完条目的正文（8 MiB 前缀夹具实测只读旧包 142 字节）。</li>
+      <li>无论续传成功与否，<b>旧报告与旧恢复包仍按原链接原样取回</b>；续传产物落在新任务目录。</li>
+      <li>也可直接在 <code>POST /api/recover</code> 表单里带 <code>job_id</code> 分流；端到端演示：<code>python3 scripts/demo_resume.py</code>（或 <code>bash scripts/demo_resume.sh</code>）。</li>
+    </ul>
+  </div>
+
+  <div class="card">
     <h2>命令行示例</h2>
     <pre>curl -sS -X POST http://localhost:8000/api/recover \\
   -F "file=@samples/truncated_scan.zip" \\
@@ -190,6 +220,7 @@ LANDING_HTML = """<!doctype html>
       <li>遇到截断或签名无法定界：立即停止扫描，报告 <code>scan.stop_offset</code> 等偏移字段。</li>
       <li>预期页在包内<b>重名</b>（≥2 个同名条目）：即使一份校验完好，也放入补扫清单，不打进结果 ZIP。</li>
       <li>仅“唯一匹配 + CRC/尺寸通过”的预期页进入新 ZIP；缺页、坏页、重名页均进入 <code>rescan_list</code>。</li>
+      <li><b>尾段续传</b>走 <code>POST /api/recover/resume</code>：偏移须等于旧原包字节数；沿用旧预期页；与拼接整包恢复等价；旧任务链接永久保留。</li>
     </ul>
   </div>
 </div>
@@ -204,6 +235,25 @@ def _job_dir(job_id: str) -> Path:
     return DATA_DIR / job_id
 
 
+async def _spool_upload(upload: UploadFile, dest: Path) -> tuple[int, str]:
+    """把上传文件分块落盘到 ``dest``，返回 ``(字节数, sha256 hex)``。"""
+    sha256 = hashlib.sha256()
+    total_size = 0
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(dest, "wb") as out_f:
+            while True:
+                chunk = await upload.read(DEFAULT_CHUNK_SIZE)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+                sha256.update(chunk)
+                total_size += len(chunk)
+    finally:
+        await upload.close()
+    return total_size, sha256.hexdigest()
+
+
 @app.get("/healthz", summary="健康检查")
 def healthz() -> dict:
     return {"status": "ok", "service": "scan-zip-recovery", "version": app.version}
@@ -214,24 +264,164 @@ def index() -> HTMLResponse:
     return HTMLResponse(LANDING_HTML)
 
 
+async def _run_resume(job_id: str | None,
+                      offset: int | None,
+                      tail_upload: UploadFile | None) -> RecoverResponse:
+    """续传公共处理：校验旧任务与偏移 -> 接收尾段 -> 拼接等价恢复 ->
+    落盘为**新任务**。旧任务目录只读，其 result.json / recovered.zip
+    永远按原链接保留。``offset`` 与 ``tail_upload`` 由路由层从兼容字段名
+    中解析后传入。"""
+    job_id = (job_id or "").strip()
+    if not JOB_ID_RE.fullmatch(job_id or ""):
+        raise HTTPException(
+            status_code=404,
+            detail="旧任务不存在或任务号格式非法（应为 POST /api/recover 返回的 32 位 hex job_id）。")
+
+    if offset is None:
+        raise HTTPException(
+            status_code=400,
+            detail="缺少起始字节偏移 offset：须提交尾段在完整原包中的起始偏移，"
+                   "且该值必须等于旧原包字节数。")
+    if offset < 0:
+        raise HTTPException(status_code=400, detail="offset 不能为负数。")
+
+    if tail_upload is None:
+        raise HTTPException(
+            status_code=400,
+            detail="缺少新收到的尾段文件：请以 multipart 字段 tail 上传"
+                   "（字段名 tail / tail_file / file 均可）。")
+
+    old_dir = DATA_DIR / job_id
+    old_result_path = old_dir / "result.json"
+    old_input_path = old_dir / "input.zip"
+    if not old_result_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"旧任务 {job_id} 的结果不存在或已过期清理，无法续传。")
+    if not old_input_path.is_file():
+        raise HTTPException(
+            status_code=409,
+            detail=f"旧任务 {job_id} 的原包 input.zip 缺失，无法拼接尾段。")
+
+    try:
+        old_data = json.loads(old_result_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise HTTPException(status_code=500,
+                            detail=f"旧任务结果无法读取：{exc}") from exc
+
+    old_size = old_input_path.stat().st_size
+    if offset != old_size:
+        old_archive_size = (old_data.get("archive") or {}).get("size")
+        old_eof = (old_data.get("scan") or {}).get("eof_offset")
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"续传起始偏移 {offset} 与旧原包字节数 {old_size} "
+                f"不符，已拒绝续传。尾段必须从旧包末尾开始拼接，即 offset "
+                f"恰好等于旧任务上传原包的总字节数（旧结果 archive.size="
+                f"{old_archive_size}，scan.eof_offset={old_eof}；注意 "
+                f"scan.stop_offset 是断电条目头偏移，不是尾段起始偏移）。"))
+
+    new_job_id = uuid.uuid4().hex
+    new_dir = DATA_DIR / new_job_id
+    new_dir.mkdir(parents=True, exist_ok=False)
+    tail_path = new_dir / "tail.bin"
+    try:
+        tail_size, _tail_sha = await _spool_upload(tail_upload, tail_path)
+    except Exception as exc:  # 尾段落盘失败
+        shutil.rmtree(new_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=f"尾段接收失败：{exc}") from exc
+
+    if tail_size == 0:
+        shutil.rmtree(new_dir, ignore_errors=True)
+        raise HTTPException(status_code=400,
+                            detail="续传尾段为空（0 字节）；请上传新收到的尾段。")
+
+    output_zip = new_dir / "recovered.zip"
+    try:
+        result = resume_package(
+            old_result=old_data,
+            old_input_path=old_input_path,
+            tail=tail_path,
+            offset=offset,
+            output_zip_path=output_zip,
+            old_recovered_zip_path=old_dir / "recovered.zip",
+            chunk_size=DEFAULT_CHUNK_SIZE,
+        )
+    except ResumeOffsetMismatch as exc:
+        # 理论上已在上面预检；核心层再校验一次（直接调用核心的场景同样生效）
+        shutil.rmtree(new_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        # 保留现场以便排查；旧任务产物未被触碰
+        (new_dir / "error.txt").write_text(
+            f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+        raise HTTPException(
+            status_code=500,
+            detail=f"续传处理失败（new_job_id={new_job_id}）："
+                   f"{type(exc).__name__}: {exc}",
+        ) from exc
+
+    old_archive = old_data.get("archive") or {}
+    result["job_id"] = new_job_id
+    result["archive"] = {
+        "filename": old_archive.get("filename") or "resumed-scan.zip",
+        "size": result["resume"]["concatenated_size"],
+        "sha256": result["resume"]["concat_sha256"],
+    }
+    result["download_url"] = f"/downloads/{new_job_id}/recovered.zip"
+    for page in result["recovered"]:
+        page["download_url"] = result["download_url"]
+
+    (new_dir / "result.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return RecoverResponse(**result)
+
+
 @app.post(
     "/api/recover",
     response_model=RecoverResponse,
-    summary="上传原包与预期页名，执行恢复",
-    responses={400: {"description": "上传为空或未提供预期页名"},
+    summary="上传原包与预期页名执行恢复；携带 job_id/offset/尾段时走续传",
+    responses={400: {"description": "上传为空 / 未提供预期页名 / 续传偏移不符"},
+               404: {"description": "旧任务不存在"},
+               409: {"description": "旧任务原包缺失"},
                500: {"description": "恢复处理内部错误"}},
 )
 async def recover(
-    file: UploadFile = File(..., description="扫描机断电后留下的未写完 ZIP 原包"),
+    file: UploadFile | None = File(
+        None, description="扫描机断电后留下的未写完 ZIP 原包；"
+                          "续传模式下若未单独给 tail，也可用本字段传尾段"),
     expected_pages: list[str] = Form(
         default=[],
         description=(
             "预期页名。可重复填写多个字段；也可填一个 JSON 数组字符串 "
             "（如 [\"page_001.png\"]）或换行/逗号分隔的文本。"
+            "续传模式（提供 job_id）下忽略本字段，沿用旧任务的预期页名。"
         ),
     ),
+    job_id: str | None = Form(
+        None, description="续传模式：旧任务号；提供后本端点进入续传流程"),
+    old_job_id: str | None = Form(None, description="job_id 的兼容别名"),
+    offset: int | None = Form(
+        None, description="续传模式：尾段在完整原包中的起始字节偏移，"
+                           "必须等于旧原包字节数"),
+    start_offset: int | None = Form(None, description="offset 的兼容别名"),
+    start_byte_offset: int | None = Form(
+        None, description="offset 的兼容别名（起始字节偏移）"),
+    tail: UploadFile | None = File(None, description="续传模式：新收到的尾段"),
+    tail_file: UploadFile | None = File(None, description="tail 的兼容字段名"),
 ) -> RecoverResponse:
-    # 表单解析（FastAPI 已收集重复字段）；再做一次规范化/校验
+    # 续传入口 1：同一个 /api/recover，靠旧任务号分流
+    if job_id or old_job_id:
+        resolved_offset = (offset if offset is not None
+                            else (start_offset if start_offset is not None
+                                  else start_byte_offset))
+        resolved_tail = tail or tail_file or file
+        return await _run_resume(job_id or old_job_id, resolved_offset,
+                                resolved_tail)
+
+    # ---- 首次恢复：原包 + 预期页名 ----
     from .zip_recovery import normalize_expected_pages
 
     expected = normalize_expected_pages(expected_pages)
@@ -241,28 +431,21 @@ async def recover(
             detail="未提供预期页名：请在 expected_pages 中至少给出一个页名"
                    "（JSON 数组、重复表单字段或换行分隔均可）。",
         )
+    if file is None:
+        raise HTTPException(
+            status_code=400,
+            detail="缺少上传的原包文件 file（multipart 字段名 file）。")
 
-    job_id = uuid.uuid4().hex
-    job_dir = DATA_DIR / job_id
+    new_job_id = uuid.uuid4().hex
+    job_dir = DATA_DIR / new_job_id
     job_dir.mkdir(parents=True, exist_ok=False)
     input_path = job_dir / "input.zip"
 
-    sha256 = hashlib.sha256()
-    total_size = 0
     try:
-        with open(input_path, "wb") as out_f:
-            while True:
-                chunk = await file.read(DEFAULT_CHUNK_SIZE)
-                if not chunk:
-                    break
-                out_f.write(chunk)
-                sha256.update(chunk)
-                total_size += len(chunk)
+        total_size, sha256_hex = await _spool_upload(file, input_path)
     except Exception as exc:  # 上传落盘失败
         shutil.rmtree(job_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"原包接收失败：{exc}") from exc
-    finally:
-        await file.close()
 
     if total_size == 0:
         shutil.rmtree(job_dir, ignore_errors=True)
@@ -280,16 +463,16 @@ async def recover(
             f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
         raise HTTPException(
             status_code=500,
-            detail=f"恢复处理失败（job_id={job_id}）：{type(exc).__name__}: {exc}",
+            detail=f"恢复处理失败（job_id={new_job_id}）：{type(exc).__name__}: {exc}",
         ) from exc
 
-    result["job_id"] = job_id
+    result["job_id"] = new_job_id
     result["archive"] = {
         "filename": file.filename or "upload.zip",
         "size": total_size,
-        "sha256": sha256.hexdigest(),
+        "sha256": sha256_hex,
     }
-    result["download_url"] = f"/downloads/{job_id}/recovered.zip"
+    result["download_url"] = f"/downloads/{new_job_id}/recovered.zip"
     for page in result["recovered"]:
         page["download_url"] = result["download_url"]
 
@@ -297,6 +480,43 @@ async def recover(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return RecoverResponse(**result)
+
+
+@app.post(
+    "/api/recover/resume",
+    response_model=RecoverResponse,
+    summary="断电尾段续传：旧任务号 + 起始偏移 + 新尾段",
+    responses={400: {"description": "偏移与旧原包字节数不符 / 尾段为空 / 参数缺失"},
+               404: {"description": "旧任务不存在"},
+               409: {"description": "旧任务原包缺失"},
+               500: {"description": "续传处理内部错误"}},
+)
+@app.post("/api/resume", response_model=RecoverResponse, include_in_schema=False)
+async def resume_recover(
+    job_id: str | None = Form(
+        None, description="旧任务号（POST /api/recover 返回的 32 位 hex job_id）"),
+    old_job_id: str | None = Form(None, description="job_id 的兼容别名"),
+    offset: int | None = Form(
+        None, description="尾段在完整原包中的起始字节偏移；必须等于旧原包字节数"),
+    start_offset: int | None = Form(None, description="offset 的兼容别名"),
+    start_byte_offset: int | None = Form(
+        None, description="offset 的兼容别名（起始字节偏移）"),
+    tail: UploadFile | None = File(None, description="新收到的尾段字节（从 offset 处开始）"),
+    tail_file: UploadFile | None = File(None, description="tail 的兼容字段名"),
+    file: UploadFile | None = File(None, description="tail 的兼容字段名 file"),
+) -> RecoverResponse:
+    """续传入口：旧任务的预期页名自动沿用，无需再次提交。
+
+    偏移 ``offset`` 必须等于旧任务原包（``input.zip``）的字节数；否则
+    400 拒绝。续传产生**全新任务号**与新下载地址，旧任务的
+    ``result.json`` 与 ``recovered.zip`` 不受影响、仍可按原链接取回。
+    """
+    resolved_offset = (offset if offset is not None
+                       else (start_offset if start_offset is not None
+                             else start_byte_offset))
+    resolved_tail = tail or tail_file or file
+    return await _run_resume(job_id or old_job_id, resolved_offset,
+                            resolved_tail)
 
 
 @app.get("/api/jobs/{job_id}", response_model=RecoverResponse,

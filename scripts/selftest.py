@@ -32,9 +32,14 @@ from app.sample_factory import (  # noqa: E402
     make_png,
 )
 from app.zip_recovery import (  # noqa: E402
+    ConcatReader,
+    LOCAL_HEADER_SIZE,
+    ResumeOffsetMismatch,
     StreamingZipWriter,
+    continue_resume_scan,
     normalize_expected_pages,
     recover_package,
+    resume_package,
     scan_archive,
 )
 
@@ -368,6 +373,341 @@ def run_edge_tests(tmp: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 续传（旧前缀 + 新尾段 == 拼接整包）
+# ---------------------------------------------------------------------------
+
+def _zip_pages(path: Path) -> dict[str, bytes]:
+    with zipfile.ZipFile(path) as zf:
+        return {n: zf.read(n) for n in zf.namelist()}
+
+
+class _CountingFile:
+    """包装磁盘文件，统计被读取的字节数（用于续传读取量断言）。"""
+
+    def __init__(self, f):
+        self.f = f
+        self.read_bytes = 0
+
+    def seek(self, *args):
+        return self.f.seek(*args)
+
+    def tell(self):
+        return self.f.tell()
+
+    def read(self, n=-1):
+        chunk = self.f.read(n)
+        self.read_bytes += len(chunk)
+        return chunk
+
+    def close(self):
+        return self.f.close()
+
+
+def run_resume_core_tests(tmp: Path) -> None:
+    section("7. 断电尾段续传核心（等价拼接 / 偏移校验 / 读取量 / 重名转补扫）")
+    pages = demo_pages()
+
+    # ---- R1：与交付 truncated_scan 同构：截在 page_005 正文 1/3 ----------
+    entries6 = [
+        (PAGE_NAMES[i], pages[PAGE_NAMES[i]],
+         0 if i % 2 == 0 else 8)
+        for i in range(6)
+    ]
+    full6, man6 = build_zip_bytes(entries6)
+    cut5 = man6[4]["data_offset"] + max(1, man6[4]["compressed_size"] // 3)
+    old_a = full6[:cut5]
+    tail_a = full6[cut5:]
+    repo_trunc = ROOT / "samples" / "truncated_scan.zip"
+    repo_scan = scan_archive(str(repo_trunc))
+    check(repo_scan.file_size == cut5
+          and repo_scan.stop.stop_offset == man6[4]["header_offset"]
+          and repo_scan.stop.reason == "truncated_data",
+          "R1 夹具参照：交付 truncated_scan.zip 的长度/停止偏移与同构切点一致"
+          f"（repo size={repo_scan.file_size} stop={repo_scan.stop.stop_offset}；"
+          f"夹具 cut={cut5} hdr={man6[4]['header_offset']}）")
+
+    old_dir = tmp / "resume-a-old"
+    old_dir.mkdir(parents=True)
+    old_in = old_dir / "input.zip"
+    old_in.write_bytes(old_a)
+    old_out = old_dir / "recovered.zip"
+    old_res = recover_package(str(old_in), PAGE_NAMES, str(old_out))
+    check(old_res["summary"]["recovered"] == 4
+          and old_res["scan"]["reason"] == "truncated_data",
+          "R1：旧任务首恢复 page_001–004，page_005 正文截断")
+    old_result_text = json.dumps(old_res, ensure_ascii=False)
+    (old_dir / "result.json").write_text(old_result_text, encoding="utf-8")
+    old_zip_bytes = old_out.read_bytes()
+    old_result_bytes = (old_dir / "result.json").read_bytes()
+
+    resumed_out = tmp / "resume-a.out.zip"
+    res = resume_package(
+        old_result=old_res, old_input_path=old_in, tail=tail_a,
+        offset=len(old_a), output_zip_path=resumed_out,
+        old_recovered_zip_path=old_out)
+    full_a_path = tmp / "resume-a-full.zip"
+    full_a_path.write_bytes(full6)
+    ref_out = tmp / "resume-a-ref.zip"
+    ref = recover_package(str(full_a_path), PAGE_NAMES, str(ref_out))
+
+    check(res["scan"] == ref["scan"],
+          f"R1：续传 scan 与拼接整包逐字段一致（stop={res['scan']['stop_offset']},"
+          f" reason={res['scan']['reason']}）")
+    check(res["entries"] == ref["entries"], "R1：续传 entries 与拼接整包一致")
+    check(res["rescan_list"] == ref["rescan_list"], "R1：补扫清单与拼接整包一致")
+    check(res["summary"] == ref["summary"]
+          and res["summary"]["recovered"] == 6
+          and res["summary"]["rescan"] == 0,
+          "R1：摘要一致且 6 页全部恢复、补扫为空")
+    got_pages = _zip_pages(resumed_out)
+    ref_pages = _zip_pages(ref_out)
+    check(set(got_pages) == set(PAGE_NAMES) and got_pages == ref_pages,
+          "R1：新结果 ZIP 6 页内容与拼接整包恢复逐字节一致")
+    with zipfile.ZipFile(resumed_out) as zf:
+        check(zf.testzip() is None, "R1：新结果 ZIP testzip 通过")
+
+    # 旧报告 / 旧恢复包原样保留
+    check(old_out.read_bytes() == old_zip_bytes,
+          "R1：续传后旧 recovered.zip 字节不变（原链接可取）")
+    check((old_dir / "result.json").read_bytes() == old_result_bytes
+          == old_result_text.encode("utf-8"),
+          "R1：续传后旧 result.json 字节不变（原链接可取）")
+    check([p["name"] for p in old_res["recovered"]] == PAGE_NAMES[:4],
+          "R1：旧报告仍记录当初的 4 页恢复结果")
+
+    # 偏移必须等于旧原包字节数
+    for bad in (len(old_a) - 1, len(old_a) + 1,
+                old_res["scan"]["stop_offset"], 0, -1):
+        try:
+            resume_package(
+                old_result=old_res, old_input_path=old_in, tail=tail_a,
+                offset=bad, output_zip_path=tmp / f"r1-bad-{bad}.zip",
+                old_recovered_zip_path=old_out)
+            check(False, f"R1：错误偏移 {bad} 必须被拒绝")
+        except ResumeOffsetMismatch as exc:
+            check(exc.old_size == len(old_a) and exc.submitted == bad,
+                  f"R1：偏移 {bad}（≠旧包 {len(old_a)}）抛 ResumeOffsetMismatch")
+        except (TypeError, ValueError):
+            check(bad == -1, f"R1：非法偏移 {bad} 被拒绝")
+
+    meta = res["resume"]
+    check(meta["offset"] == len(old_a) and meta["tail_size"] == len(tail_a)
+          and meta["concatenated_size"] == len(full6)
+          and meta["scan_resume_offset"] == man6[4]["header_offset"],
+          "R1：resume 血缘偏移/尺寸正确（续扫起点=page_005 头偏移）")
+    check(meta["prefix_entries_reused"] == 4,
+          "R1：4 个旧前缀条目沿用旧核验结论")
+    check(meta["pages_reused_from_old_zip"] == 4
+          and meta["pages_extracted_from_concat"] == 2,
+          "R1：4 个旧页复用旧恢复包，边界页+新页从拼接流抽取")
+    check(meta["concat_sha256"] == __import__("hashlib").sha256(full6).hexdigest(),
+          "R1：concat_sha256 等于拼接整包 SHA-256")
+
+    # ---- R2：读取量不随旧已验完条目体积增长 -------------------------------
+    big1 = b"R2-BIG-PAGE-1-" + b"Z" * (2 * 1024 * 1024)
+    big2 = b"R2-BIG-PAGE-2-" + b"Y" * (2 * 1024 * 1024)
+    boundary = b"R2-BOUNDARY-" + b"B" * 4096
+    big_full, man_b = build_zip_bytes([
+        ("big1.bin", big1, 0), ("big2.bin", big2, 0),
+        ("boundary.bin", boundary, 0)])
+    cut_b = man_b[2]["data_offset"] + 100  # 边界页正文只写了 100 字节
+    old_b = big_full[:cut_b]
+    tail_b = big_full[cut_b:]
+    old_b_dir = tmp / "resume-b-old"
+    old_b_dir.mkdir(parents=True)
+    old_b_in = old_b_dir / "input.zip"
+    old_b_in.write_bytes(old_b)
+    old_b_out = old_b_dir / "recovered.zip"
+    old_b_res = recover_package(
+        str(old_b_in), ["big1.bin", "big2.bin", "boundary.bin"], str(old_b_out))
+    check(old_b_res["summary"]["recovered"] == 2, "R2：大体积前缀旧任务恢复 2 页")
+
+    counting = _CountingFile(open(old_b_in, "rb"))
+    reader = ConcatReader([counting, tail_b])
+    rep_b, start_b = continue_resume_scan(
+        reader, reader.total_size, old_b_res, chunk_size=1 << 20)
+    old_reads = counting.read_bytes
+    counting.close()
+    check(old_reads < 200_000,
+          f"R2：续传扫描从旧包只读 {old_reads} 字节（边界头+100 字节残体），"
+          "远小于已验完前缀 4 MiB+，读取量不随旧条目体积增长")
+    check(rep_b.stop.status == "completed"
+          and rep_b.stop.reason == "central_directory_reached"
+          and [e.name for e in rep_b.entries]
+          == ["big1.bin", "big2.bin", "boundary.bin"]
+          and rep_b.entries[2].verification == "ok",
+          "R2：续扫补齐边界页并扫到中央目录，合并条目完整")
+
+    big_full_path = tmp / "resume-b-full.zip"
+    big_full_path.write_bytes(big_full)
+    res_b = resume_package(
+        old_result=old_b_res, old_input_path=old_b_in, tail=tail_b,
+        offset=len(old_b), output_zip_path=tmp / "resume-b.out.zip",
+        old_recovered_zip_path=old_b_out)
+    ref_b = recover_package(
+        str(big_full_path), ["big1.bin", "big2.bin", "boundary.bin"],
+        str(tmp / "resume-b-ref.zip"))
+    check(res_b["scan"] == ref_b["scan"] and res_b["entries"] == ref_b["entries"],
+          "R2：大前缀场景续传与整包恢复一致")
+    pages_b = _zip_pages(tmp / "resume-b.out.zip")
+    check(pages_b["big1.bin"] == big1 and pages_b["big2.bin"] == big2
+          and pages_b["boundary.bin"] == boundary,
+          "R2：大前缀页内容（复用旧包）与补齐的边界页均正确")
+    check(res_b["resume"]["pages_reused_from_old_zip"] == 2
+          and res_b["resume"]["pages_extracted_from_concat"] == 1,
+          "R2：打包阶段同样不重读两个旧大页正文（复用旧恢复包）")
+
+    # ---- R3：旧包截在条目头的不同位置（签名/固定字段/文件名） -------------
+    entries_c = [
+        ("p1.png", pages["page_001.png"], 8),
+        ("cutpage.png", pages["page_005.png"], 0),
+        ("p3.png", pages["page_006.png"], 8),
+    ]
+    full_c, man_c = build_zip_bytes(entries_c)
+    h_cut = man_c[1]["header_offset"]
+    names_c = ["p1.png", "cutpage.png", "p3.png"]
+    for label, cut_pos in [
+        ("signature-4", h_cut + 4),
+        ("fixed-fields", h_cut + 10),
+        ("name-partial", h_cut + LOCAL_HEADER_SIZE + 3),
+    ]:
+        old_c = full_c[:cut_pos]
+        tail_c = full_c[cut_pos:]
+        d_c = tmp / f"resume-c-{label}"
+        d_c.mkdir(parents=True)
+        in_c = d_c / "input.zip"
+        in_c.write_bytes(old_c)
+        out_c = d_c / "rec.zip"
+        old_c_res = recover_package(str(in_c), names_c, str(out_c))
+        check(old_c_res["scan"]["reason"] == "truncated_header",
+              f"R3[{label}]：旧包判定 truncated_header（实际 "
+              f"{old_c_res['scan']['reason']}）")
+        res_c = resume_package(
+            old_result=old_c_res, old_input_path=in_c, tail=tail_c,
+            offset=len(old_c), output_zip_path=tmp / f"resume-c-{label}.out.zip",
+            old_recovered_zip_path=out_c)
+        full_c_path = tmp / f"resume-c-{label}-full.zip"
+        full_c_path.write_bytes(full_c)
+        ref_c = recover_package(str(full_c_path), names_c,
+                               str(tmp / f"resume-c-{label}-ref.zip"))
+        check(res_c["scan"] == ref_c["scan"]
+              and res_c["entries"] == ref_c["entries"]
+              and res_c["rescan_list"] == ref_c["rescan_list"],
+              f"R3[{label}]：截在条目头的续传结果与拼接整包完全一致")
+        pc = _zip_pages(tmp / f"resume-c-{label}.out.zip")
+        check(pc == {"p1.png": pages["page_001.png"],
+                     "cutpage.png": pages["page_005.png"],
+                     "p3.png": pages["page_006.png"]},
+              f"R3[{label}]：三个页内容逐字节正确")
+
+    # ---- R4：尾段出现另一条同名记录（后一条正文仍截断）-> 旧页改补扫 ------
+    d1 = pages["page_001.png"]
+    d2_first = pages["page_002.png"]
+    d3 = pages["page_003.png"]
+    d2_second = make_png(rgb=(20, 200, 120), seed=99)
+    head_full_d, man_d = build_zip_bytes([
+        ("page_001.png", d1, 8),
+        ("page_002.png", d2_first, 0),
+        ("page_003.png", d3, 8),
+    ])
+    head_local_d = head_full_d[:man_d[2]["end_offset"]]  # 仅本地条目，无 CD
+    cut_d = man_d[2]["data_offset"] + man_d[2]["compressed_size"] // 2
+    old_d = head_local_d[:cut_d]
+    dup_full_d, man_dup_d = build_zip_bytes([("page_002.png", d2_second, 8)])
+    dup_cut_d = (man_dup_d[0]["data_offset"]
+                 + man_dup_d[0]["compressed_size"] // 2)
+    dup_partial_d = dup_full_d[:dup_cut_d]
+    tail_d = head_local_d[cut_d:] + dup_partial_d
+    concat_d = old_d + tail_d
+    names_d = ["page_001.png", "page_002.png", "page_003.png"]
+
+    d_d = tmp / "resume-d-old"
+    d_d.mkdir(parents=True)
+    in_d = d_d / "input.zip"
+    in_d.write_bytes(old_d)
+    out_d = d_d / "rec.zip"
+    old_d_res = recover_package(str(in_d), names_d, str(out_d))
+    check([p["name"] for p in old_d_res["recovered"]]
+          == ["page_001.png", "page_002.png"],
+          "R4：旧任务曾找回 page_002（第一份完好同名记录）")
+    old_d_zip_bytes = out_d.read_bytes()
+
+    res_d = resume_package(
+        old_result=old_d_res, old_input_path=in_d, tail=tail_d,
+        offset=len(old_d), output_zip_path=tmp / "resume-d.out.zip",
+        old_recovered_zip_path=out_d)
+    check([p["name"] for p in res_d["recovered"]]
+          == ["page_001.png", "page_003.png"],
+          "R4：续传识别尾段第二条 page_002 后，原找回的 page_002 改为补扫")
+    item2 = next(i for i in res_d["rescan_list"] if i["name"] == "page_002.png")
+    states = [o["verification"] for o in item2["occurrences"]]
+    check(item2["reason"] == "duplicate_name"
+          and len(item2["occurrences"]) == 2
+          and states == ["ok", "truncated_data"],
+          f"R4：page_002 判 duplicate_name，两份状态 {states}（后一条仍截断）")
+    trunc_off = next(o["header_offset"] for o in item2["occurrences"]
+                     if o["verification"] == "truncated_data")
+    check(res_d["scan"]["status"] == "stopped"
+          and res_d["scan"]["reason"] == "truncated_data"
+          and res_d["scan"]["stop_offset"] == trunc_off,
+          "R4：停止偏移落在仍截断的后一条同名记录头")
+    concat_d_path = tmp / "resume-d-concat.zip"
+    concat_d_path.write_bytes(concat_d)
+    ref_d = recover_package(str(concat_d_path), names_d,
+                            str(tmp / "resume-d-ref.zip"))
+    check(res_d["scan"] == ref_d["scan"]
+          and res_d["rescan_list"] == ref_d["rescan_list"]
+          and res_d["entries"] == ref_d["entries"],
+          "R4：重名+后条截断场景与拼接整包恢复完全一致")
+    pages_d = _zip_pages(tmp / "resume-d.out.zip")
+    check("page_002.png" not in pages_d
+          and pages_d["page_001.png"] == d1
+          and pages_d["page_003.png"] == d3,
+          "R4：新结果 ZIP 不含 page_002，其余页字节正确")
+    old_pages_d = _zip_pages(out_d)
+    check(old_pages_d["page_002.png"] == d2_first
+          and out_d.read_bytes() == old_d_zip_bytes,
+          "R4：旧恢复包仍按原内容保留（含原先找回的 page_002），字节不变")
+
+    # ---- R5：旧包恰好完整停在条目边界（旧扫描 completed/EOF） -------------
+    entries_e = [("e1.png", pages["page_001.png"], 0),
+                ("e2.png", pages["page_002.png"], 8),
+                ("e3.png", pages["page_003.png"], 0)]
+    full_e, man_e = build_zip_bytes(entries_e)
+    cut_e = man_e[1]["end_offset"]  # 前两条完整，第三条头都未开始
+    old_e = full_e[:cut_e]
+    tail_e = full_e[cut_e:]
+    d_e = tmp / "resume-e-old"
+    d_e.mkdir(parents=True)
+    in_e = d_e / "input.zip"
+    in_e.write_bytes(old_e)
+    out_e = d_e / "rec.zip"
+    names_e = ["e1.png", "e2.png", "e3.png"]
+    old_e_res = recover_package(str(in_e), names_e, str(out_e))
+    check(old_e_res["scan"]["status"] == "completed"
+          and old_e_res["scan"]["reason"] == "eof_after_local_entries"
+          and old_e_res["scan"]["stop_offset"] == len(old_e),
+          "R5：旧包干净停在边界，旧扫描 completed/eof")
+    res_e = resume_package(
+        old_result=old_e_res, old_input_path=in_e, tail=tail_e,
+        offset=len(old_e), output_zip_path=tmp / "resume-e.out.zip",
+        old_recovered_zip_path=out_e)
+    full_e_path = tmp / "resume-e-full.zip"
+    full_e_path.write_bytes(full_e)
+    ref_e = recover_package(str(full_e_path), names_e,
+                            str(tmp / "resume-e-ref.zip"))
+    check(res_e["scan"] == ref_e["scan"]
+          and res_e["entries"] == ref_e["entries"]
+          and [p["name"] for p in res_e["recovered"]] == names_e,
+          "R5：旧扫描已 completed 的边界续传同样等价整包，3 页全恢复")
+    check(_zip_pages(tmp / "resume-e.out.zip")
+          == {"e1.png": pages["page_001.png"],
+              "e2.png": pages["page_002.png"],
+              "e3.png": pages["page_003.png"]},
+          "R5：续传补齐的 e3 与复用的 e1/e2 内容均正确")
+
+
+# ---------------------------------------------------------------------------
 # HTTP 端到端（TestClient）
 # ---------------------------------------------------------------------------
 
@@ -481,6 +821,214 @@ def run_http_tests(samples_dir: Path, tmp: Path) -> None:
     )
     check(r.status_code == 400, "HTTP：空原包 -> 400")
 
+    # ------------------------------------------------------------------
+    # 续传 API：/api/recover/resume、/api/resume 别名、/api/recover 分流
+    # ------------------------------------------------------------------
+    section("4b. 续传 HTTP 端到端（偏移校验 / 新任务 / 旧链接不变 / 重名）")
+    rp_pages = demo_pages()
+    rp_entries = [
+        (PAGE_NAMES[i], rp_pages[PAGE_NAMES[i]],
+         0 if i % 2 == 0 else 8)
+        for i in range(6)
+    ]
+    rp_full, rp_man = build_zip_bytes(rp_entries)
+    rp_cut = rp_man[4]["data_offset"] + max(1, rp_man[4]["compressed_size"] // 3)
+    rp_old = rp_full[:rp_cut]
+    rp_tail = rp_full[rp_cut:]
+    rp_fixture = tmp / "http-resume"
+    rp_fixture.mkdir(parents=True, exist_ok=True)
+    (rp_fixture / "old.zip").write_bytes(rp_old)
+    (rp_fixture / "tail.bin").write_bytes(rp_tail)
+    jobs_root = Path(os.environ["RECOVERY_DATA_DIR"])
+
+    r = client.post(
+        "/api/recover",
+        files={"file": ("truncated-scan.zip", rp_old, "application/zip")},
+        data={"expected_pages": json.dumps(PAGE_NAMES)},
+    )
+    check(r.status_code == 200, f"HTTP 续传夹具：旧截断包提交 200（{r.text[:300]}）")
+    rp_old_job = r.json()
+    rp_old_id = rp_old_job["job_id"]
+    check(rp_old_job["summary"]["recovered"] == 4,
+          "HTTP 续传：旧任务首恢复 4 页")
+    rp_old_job_json = client.get(f"/api/jobs/{rp_old_id}").content
+    rp_old_zip_resp = client.get(rp_old_job["download_url"])
+    check(rp_old_zip_resp.status_code == 200, "HTTP 续传：旧恢复包下载 200")
+    rp_old_zip_bytes = rp_old_zip_resp.content
+    rp_old_disk_result = (jobs_root / rp_old_id / "result.json").read_bytes()
+    rp_old_disk_zip = (jobs_root / rp_old_id / "recovered.zip").read_bytes()
+
+    spec = client.get("/openapi.json").json()
+    check("/api/recover/resume" in spec["paths"],
+          "HTTP：OpenAPI 暴露 POST /api/recover/resume")
+
+    with open(rp_fixture / "tail.bin", "rb") as tf:
+        r = client.post(
+            "/api/recover/resume",
+            data={"job_id": rp_old_id, "offset": str(len(rp_old))},
+            files={"tail": ("tail.bin", tf, "application/octet-stream")},
+        )
+    check(r.status_code == 200,
+          f"HTTP：POST /api/recover/resume 200（{r.status_code} {r.text[:500]}）")
+    rp_new = r.json()
+    rp_new_id = rp_new["job_id"]
+    check(rp_new_id != rp_old_id and len(rp_new_id) == 32,
+          "HTTP 续传：返回全新 32 位 hex 任务号")
+    check(rp_new["download_url"] == f"/downloads/{rp_new_id}/recovered.zip",
+          "HTTP 续传：返回新任务下载地址")
+    check(rp_new["resume"] is not None
+          and rp_new["resume"]["source_job_id"] == rp_old_id
+          and rp_new["resume"]["offset"] == len(rp_old)
+          and rp_new["resume"]["concatenated_size"] == len(rp_full),
+          "HTTP 续传：响应 resume 血缘块记录旧任务/偏移/拼接大小")
+    check(rp_new["archive"]["size"] == len(rp_full)
+          and len(rp_new["archive"]["sha256"]) == 64,
+          "HTTP 续传：archive 元数据描述拼接整包")
+    check(rp_new["summary"]["recovered"] == 6
+          and rp_new["summary"]["rescan"] == 0
+          and rp_new["scan"]["status"] == "completed",
+          f"HTTP 续传：6 页全恢复（summary={rp_new['summary']}）")
+
+    r = client.get(rp_new["download_url"])
+    check(r.status_code == 200 and r.content[:2] == b"PK",
+          "HTTP 续传：新下载地址可取结果 ZIP")
+    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+        check(zf.testzip() is None
+              and sorted(zf.namelist()) == sorted(PAGE_NAMES),
+              "HTTP 续传：新 ZIP 完整且含 6 页")
+        for n in PAGE_NAMES:
+            check(zf.read(n) == rp_pages[n], f"HTTP 续传：新 ZIP 页内容 {n} 正确")
+    r = client.get(f"/api/jobs/{rp_new_id}")
+    check(r.status_code == 200
+          and r.json()["resume"]["source_job_id"] == rp_old_id,
+          "HTTP 续传：GET 新任务结果可复查且带血缘")
+
+    # 旧报告 / 旧恢复包：响应与磁盘均原样
+    check(client.get(f"/api/jobs/{rp_old_id}").content == rp_old_job_json,
+          "HTTP 续传后：GET 旧任务 JSON 与续传前一致")
+    check(client.get(rp_old_job["download_url"]).content == rp_old_zip_bytes,
+          "HTTP 续传后：旧恢复包下载字节与续传前一致")
+    check((jobs_root / rp_old_id / "result.json").read_bytes() == rp_old_disk_result
+          and (jobs_root / rp_old_id / "recovered.zip").read_bytes() == rp_old_disk_zip,
+          "HTTP 续传后：旧任务目录 result.json/recovered.zip 磁盘字节不变")
+    check((jobs_root / rp_new_id / "result.json").is_file()
+          and (jobs_root / rp_new_id / "tail.bin").is_file(),
+          "HTTP 续传：新任务目录落盘 result.json 与 tail.bin")
+
+    # 偏移不符 -> 400（且不产生新任务目录）
+    jobs_before = {p.name for p in jobs_root.iterdir() if p.is_dir()}
+    with open(rp_fixture / "tail.bin", "rb") as tf:
+        r = client.post(
+            "/api/recover/resume",
+            data={"job_id": rp_old_id, "offset": str(len(rp_old) - 1)},
+            files={"tail": ("tail.bin", tf, "application/octet-stream")},
+        )
+    check(r.status_code == 400 and "不符" in r.json().get("detail", ""),
+          f"HTTP 续传：偏移≠旧包字节数 -> 400（实际 {r.status_code}）")
+    jobs_after = {p.name for p in jobs_root.iterdir() if p.is_dir()}
+    check(jobs_before == jobs_after, "HTTP 续传：偏移被拒时不创建新任务目录")
+    r = client.post(
+        "/api/recover/resume",
+        data={"job_id": rp_old_id, "offset": str(rp_old_job["scan"]["stop_offset"])},
+        files={"tail": ("tail.bin", rp_tail, "application/octet-stream")},
+    )
+    check(r.status_code == 400,
+          "HTTP 续传：误把 scan.stop_offset 当 offset 也被 400 拒绝")
+
+    # 旧任务不存在 / 号格式非法 / 缺参
+    r = client.post(
+        "/api/recover/resume",
+        data={"job_id": "0" * 32, "offset": str(len(rp_old))},
+        files={"tail": ("tail.bin", rp_tail, "application/octet-stream")},
+    )
+    check(r.status_code == 404, "HTTP 续传：未知旧任务 -> 404")
+    r = client.post(
+        "/api/recover/resume",
+        data={"job_id": "not-a-job", "offset": "1"},
+        files={"tail": ("tail.bin", b"x", "application/octet-stream")},
+    )
+    check(r.status_code == 404, "HTTP 续传：非法任务号 -> 404")
+    r = client.post("/api/recover/resume",
+                    data={"job_id": rp_old_id, "offset": str(len(rp_old))})
+    check(r.status_code == 400, "HTTP 续传：缺少尾段文件 -> 400")
+    r = client.post("/api/recover/resume",
+                    data={"job_id": rp_old_id},
+                    files={"tail": ("tail.bin", rp_tail, "application/octet-stream")})
+    check(r.status_code == 400, "HTTP 续传：缺少 offset -> 400")
+
+    # 同一 /api/recover 携带 job_id 分流；别名 /api/resume + old_job_id/start_offset/tail_file
+    r = client.post(
+        "/api/recover",
+        data={"job_id": rp_old_id, "offset": str(len(rp_old))},
+        files={"file": ("tail.bin", rp_tail, "application/octet-stream")},
+    )
+    check(r.status_code == 200
+          and r.json()["job_id"] != rp_old_id
+          and r.json()["summary"]["recovered"] == 6,
+          f"HTTP 续传：POST /api/recover 带 job_id 分流成功（{r.status_code}）")
+    r = client.post(
+        "/api/resume",
+        data={"old_job_id": rp_old_id, "start_offset": str(len(rp_old))},
+        files={"tail_file": ("tail.bin", rp_tail, "application/octet-stream")},
+    )
+    check(r.status_code == 200
+          and r.json()["resume"]["source_job_id"] == rp_old_id
+          and r.json()["summary"]["recovered"] == 6,
+          f"HTTP 续传：/api/resume 别名 + 兼容字段名成功（{r.status_code}）")
+
+    # 重名在尾段（后一条截断）经 HTTP：原找回页转补扫，旧包链接仍取旧内容
+    d1 = rp_pages["page_001.png"]
+    d2_first = rp_pages["page_002.png"]
+    d3 = rp_pages["page_003.png"]
+    d2_second = make_png(rgb=(20, 200, 120), seed=99)
+    hd, md = build_zip_bytes([
+        ("page_001.png", d1, 8),
+        ("page_002.png", d2_first, 0),
+        ("page_003.png", d3, 8),
+    ])
+    hl = hd[:md[2]["end_offset"]]
+    cd = md[2]["data_offset"] + md[2]["compressed_size"] // 2
+    od_bytes = hl[:cd]
+    dp, mdp = build_zip_bytes([("page_002.png", d2_second, 8)])
+    dup_part = dp[:mdp[0]["data_offset"] + mdp[0]["compressed_size"] // 2]
+    td_bytes = hl[cd:] + dup_part
+    names_d = ["page_001.png", "page_002.png", "page_003.png"]
+    r = client.post(
+        "/api/recover",
+        files={"file": ("dup-tail-old.zip", od_bytes, "application/zip")},
+        data={"expected_pages": json.dumps(names_d)},
+    )
+    check(r.status_code == 200, "HTTP 续传重名夹具：旧包提交 200")
+    d_old = r.json()
+    d_old_id = d_old["job_id"]
+    d_old_zip_before = client.get(d_old["download_url"]).content
+    r = client.post(
+        "/api/recover/resume",
+        data={"job_id": d_old_id, "offset": str(len(od_bytes))},
+        files={"tail": ("dup-tail.bin", td_bytes, "application/octet-stream")},
+    )
+    check(r.status_code == 200, f"HTTP 续传重名：续传 200（{r.text[:400]}）")
+    d_new = r.json()
+    check([p["name"] for p in d_new["recovered"]]
+          == ["page_001.png", "page_003.png"],
+          "HTTP 续传重名：page_002 从恢复列表移除")
+    d_item = next(i for i in d_new["rescan_list"] if i["name"] == "page_002.png")
+    check(d_item["reason"] == "duplicate_name"
+          and [o["verification"] for o in d_item["occurrences"]]
+          == ["ok", "truncated_data"],
+          "HTTP 续传重名：补扫清单为 duplicate_name 且后一条仍截断")
+    d_new_zip = client.get(d_new["download_url"]).content
+    with zipfile.ZipFile(io.BytesIO(d_new_zip)) as zf:
+        check("page_002.png" not in zf.namelist(),
+              "HTTP 续传重名：新 ZIP 不含 page_002")
+    d_old_zip_after = client.get(d_old["download_url"]).content
+    check(d_old_zip_after == d_old_zip_before,
+          "HTTP 续传重名：旧恢复包下载字节不变")
+    with zipfile.ZipFile(io.BytesIO(d_old_zip_after)) as zf:
+        check(zf.read("page_002.png") == d2_first
+              and zf.testzip() is None,
+              "HTTP 续传重名：旧恢复包仍含当初找回的第一份 page_002")
+
 
 # ---------------------------------------------------------------------------
 # 交付目录中的样例复核
@@ -584,6 +1132,7 @@ def main() -> int:
     print(f"临时目录: {tmp}")
 
     run_core_tests(samples_dir, tmp)
+    run_resume_core_tests(tmp)
     run_http_tests(samples_dir, tmp)
     run_repo_samples_check()
     run_memory_scaling(tmp)

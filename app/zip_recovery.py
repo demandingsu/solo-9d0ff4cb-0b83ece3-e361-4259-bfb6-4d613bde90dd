@@ -37,12 +37,15 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import io
 import json
 import os
 import re
 import struct
 import zlib
-from contextlib import contextmanager
+import zipfile
+from contextlib import contextmanager, nullcontext
 from typing import BinaryIO, Iterator, Optional
 
 # ---- ZIP 常量 ---------------------------------------------------------------
@@ -115,6 +118,129 @@ class TruncatedArchive(Exception):
         self.message = message
         self.expected = expected
         self.remaining = remaining
+
+
+class ResumeOffsetMismatch(ValueError):
+    """续传提交的起始偏移与旧原包实际字节数不一致（HTTP 层映射为 400）。"""
+
+    def __init__(self, submitted: int, old_size: int,
+                 old_archive_size: Optional[int] = None):
+        self.submitted = submitted
+        self.old_size = old_size
+        self.old_archive_size = old_archive_size
+        archived = (f"，旧任务结果记录 archive.size={old_archive_size}"
+                    if old_archive_size is not None else "")
+        super().__init__(
+            f"续传起始偏移 {submitted} 与旧原包字节数 {old_size} 不符："
+            f"新尾段必须从旧包末尾（偏移 {old_size}）开始拼接{archived}；"
+            "请提交旧任务上传时原包的总字节数作为 offset。")
+
+
+class ConcatReader:
+    """把多个分段逻辑拼接成一个可 seek 的只读二进制流。
+
+    续传时用它把「旧任务落盘的 input.zip」与「新收到的尾段」拼成完整包
+    视图：偏移坐标与物理拼接 ``old_bytes + tail_bytes`` 完全一致，但不
+    物理复制旧包。分段可以是文件路径、``bytes``/``bytearray`` 或任意带
+    ``seek/tell/read`` 的类文件对象。
+
+    ``segment_bytes_read`` 记录每个分段被读取的字节数，可供测试核验
+    “续传扫描不重读旧包已验完条目正文”这一性质。
+    """
+
+    def __init__(self, segments: list):
+        self._segments: list[tuple[int, int, BinaryIO]] = []
+        self._handles: list[BinaryIO] = []
+        self.segment_bytes_read: list[int] = []
+        pos = 0
+        for seg in segments:
+            if isinstance(seg, (str, os.PathLike)):
+                handle = open(os.fspath(seg), "rb")
+                self._handles.append(handle)
+                size = os.fstat(handle.fileno()).st_size
+                obj: BinaryIO = handle
+            elif isinstance(seg, (bytes, bytearray)):
+                obj = io.BytesIO(bytes(seg))
+                size = len(seg)
+            else:
+                obj = seg
+                cur = obj.tell()
+                obj.seek(0, os.SEEK_END)
+                size = obj.tell()
+                obj.seek(cur)
+            self._segments.append((pos, pos + size, obj))
+            self.segment_bytes_read.append(0)
+            pos += size
+        self.total_size = pos
+        self._pos = 0
+
+    def _segment_index_at(self, pos: int) -> int:
+        for i, (start, end, _obj) in enumerate(self._segments):
+            if start <= pos < end:
+                return i
+        return -1
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_CUR:
+            offset += self._pos
+        elif whence == os.SEEK_END:
+            offset += self.total_size
+        if offset < 0:
+            raise OSError("seek 偏移不能为负")
+        self._pos = offset
+        return offset
+
+    def tell(self) -> int:
+        return self._pos
+
+    def read(self, size: Optional[int] = -1) -> bytes:
+        if size is None or size < 0:
+            want = self.total_size - self._pos
+        else:
+            want = min(size, self.total_size - self._pos)
+        if want <= 0:
+            return b""
+        chunks: list[bytes] = []
+        pos = self._pos
+        remaining = want
+        while remaining > 0 and pos < self.total_size:
+            idx = self._segment_index_at(pos)
+            if idx < 0:
+                break
+            start, end, obj = self._segments[idx]
+            obj.seek(pos - start)
+            chunk = obj.read(min(remaining, end - pos))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            self.segment_bytes_read[idx] += len(chunk)
+            pos += len(chunk)
+            remaining -= len(chunk)
+        self._pos = pos
+        return b"".join(chunks)
+
+    def close(self) -> None:
+        for handle in self._handles:
+            handle.close()
+
+    def __enter__(self) -> "ConcatReader":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def hash_segments_sha256(segments: list,
+                         chunk_size: int = DEFAULT_CHUNK_SIZE) -> str:
+    """对若干分段的逻辑拼接计算 SHA-256（分块，不持有整包）。"""
+    digest = hashlib.sha256()
+    with ConcatReader(segments) as reader:
+        while True:
+            chunk = reader.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 # ---- 数据模型 ---------------------------------------------------------------
@@ -412,17 +538,27 @@ def _discard_data(fp: BinaryIO, compressed_size: int, rec: EntryRecord,
 
 # ---- 顺序扫描 ---------------------------------------------------------------
 
-def scan_archive(path: str | os.PathLike[str],
-                  chunk_size: int = DEFAULT_CHUNK_SIZE) -> ScanReport:
-    """顺序扫描 ZIP 本地文件头并核验所有受支持条目。
+def scan_stream(fp: BinaryIO, file_size: int,
+                chunk_size: int = DEFAULT_CHUNK_SIZE,
+                *,
+                seed_entries: Optional[list[EntryRecord]] = None,
+                start_offset: int = 0,
+                initial_last_complete_offset: int = 0,
+                path_label: str = "<stream>") -> ScanReport:
+    """在已打开的归档流上顺序扫描 ZIP 本地文件头并核验受支持条目。
 
-    永不因归档损坏而抛出（除文件本身无法打开外）：所有截断/损坏都转化为
+    永不因归档损坏而抛出（除流本身不可读外）：所有截断/损坏都转化为
     ``ScanReport.stop`` 与条目的 ``verification`` 状态。
+
+    续传参数
+    --------
+    ``seed_entries``：旧任务已解析并核验过的前缀条目（直接沿用其结论，
+    不再读取其正文）；``start_offset``：旧报告的 ``stop_offset``，扫描
+    从该逻辑边界继续（边界处未完成的条目会被重新解析/核验）；
+    ``initial_last_complete_offset``：旧报告的 ``last_complete_offset``。
     """
-    path = os.fspath(path)
-    file_size = os.path.getsize(path)
-    entries: list[EntryRecord] = []
-    last_complete_offset = 0
+    entries: list[EntryRecord] = list(seed_entries) if seed_entries else []
+    last_complete_offset = initial_last_complete_offset
     stop: Optional[StopInfo] = None
 
     def stopped(reason: str, offset: int, error_offset: int,
@@ -440,196 +576,205 @@ def scan_archive(path: str | os.PathLike[str],
             last_complete_offset=last_complete_offset, message=message,
         )
 
-    with open(path, "rb") as fp:
-        while True:
-            header_offset = fp.tell()
-            sig = fp.read(4)
+    fp.seek(start_offset)
+    while True:
+        header_offset = fp.tell()
+        sig = fp.read(4)
 
-            if len(sig) == 0:
+        if len(sig) == 0:
+            stop = completed(
+                "eof_after_local_entries", header_offset,
+                "本地条目区已到文件尾：所有已写入的本地条目均已解析；"
+                "未见中央目录/EOCD（断电时中央目录通常未及写入），"
+                "不影响本地条目核验结果。",
+            )
+            break
+
+        if len(sig) < 4:
+            stop = stopped(
+                "truncated_signature", header_offset, fp.tell(),
+                f"在字节偏移 {header_offset} 处本地头签名被截断："
+                f"仅读到 {len(sig)} 字节（期望 PK\\x03\\x04），扫描停止。",
+            )
+            entries.append(EntryRecord(
+                index=len(entries), name="", header_offset=header_offset,
+                data_offset=fp.tell(), compression="unknown", method=-1,
+                flags=0, encrypted=False, utf8_name=False, zip64=False,
+                crc_expected=0, compressed_size=0,
+                uncompressed_size=0, verification="truncated_signature",
+                detail="签名不完整",
+            ))
+            break
+
+        if sig != LOCAL_SIG_BYTES:
+            if sig == CENTRAL_SIG_BYTES:
                 stop = completed(
-                    "eof_after_local_entries", header_offset,
-                    "本地条目区已到文件尾：所有已写入的本地条目均已解析；"
-                    "未见中央目录/EOCD（断电时中央目录通常未及写入），"
-                    "不影响本地条目核验结果。",
+                    "central_directory_reached", header_offset,
+                    f"在偏移 {header_offset} 遇到中央目录头 PK\\x01\\x02，"
+                    "全部本地条目已顺序解析完成。",
                 )
-                break
-
-            if len(sig) < 4:
+            else:
                 stop = stopped(
-                    "truncated_signature", header_offset, fp.tell(),
-                    f"在字节偏移 {header_offset} 处本地头签名被截断："
-                    f"仅读到 {len(sig)} 字节（期望 PK\\x03\\x04），扫描停止。",
+                    "bad_signature", header_offset, fp.tell(),
+                    f"在字节偏移 {header_offset} 处期望本地文件头签名 "
+                    f"PK\\x03\\x04，实际读到 {sig!r}，条目边界无法确定，"
+                    "扫描停止。",
                 )
-                entries.append(EntryRecord(
-                    index=len(entries), name="", header_offset=header_offset,
-                    data_offset=fp.tell(), compression="unknown", method=-1,
-                    flags=0, encrypted=False, utf8_name=False, zip64=False,
-                    crc_expected=0, compressed_size=0,
-                    uncompressed_size=0, verification="truncated_signature",
-                    detail="签名不完整",
-                ))
-                break
+            break
 
-            if sig != LOCAL_SIG_BYTES:
-                if sig == CENTRAL_SIG_BYTES:
-                    stop = completed(
-                        "central_directory_reached", header_offset,
-                        f"在偏移 {header_offset} 遇到中央目录头 PK\\x01\\x02，"
-                        "全部本地条目已顺序解析完成。",
-                    )
-                else:
-                    stop = stopped(
-                        "bad_signature", header_offset, fp.tell(),
-                        f"在字节偏移 {header_offset} 处期望本地文件头签名 "
-                        f"PK\\x03\\x04，实际读到 {sig!r}，条目边界无法确定，"
-                        "扫描停止。",
-                    )
-                break
+        # 解析 26 字节固定字段（签名已读走）
+        try:
+            fixed = _read_exact_header_bytes(
+                fp, LOCAL_HEADER_SIZE - 4, "本地文件头固定字段",
+                header_offset)
+        except TruncatedArchive as exc:
+            stop = stopped("truncated_header", header_offset, fp.tell(),
+                            exc.message)
+            entries.append(EntryRecord(
+                index=len(entries), name="", header_offset=header_offset,
+                data_offset=fp.tell(), compression="unknown", method=-1,
+                flags=0, encrypted=False, utf8_name=False, zip64=False,
+                crc_expected=0, compressed_size=0,
+                uncompressed_size=0, verification="truncated_header",
+                detail=exc.message,
+            ))
+            break
 
-            # 解析 26 字节固定字段（签名已读走）
-            try:
-                fixed = _read_exact_header_bytes(
-                    fp, LOCAL_HEADER_SIZE - 4, "本地文件头固定字段",
-                    header_offset)
-            except TruncatedArchive as exc:
-                stop = stopped("truncated_header", header_offset, fp.tell(),
-                                exc.message)
-                entries.append(EntryRecord(
-                    index=len(entries), name="", header_offset=header_offset,
-                    data_offset=fp.tell(), compression="unknown", method=-1,
-                    flags=0, encrypted=False, utf8_name=False, zip64=False,
-                    crc_expected=0, compressed_size=0,
-                    uncompressed_size=0, verification="truncated_header",
-                    detail=exc.message,
-                ))
-                break
+        (version_needed, flags, method, _mod_time, _mod_date,
+         crc_expected, compressed_size, uncompressed_size,
+         name_len, extra_len) = struct.unpack("<HHHHHIIIHH", fixed)
 
-            (version_needed, flags, method, _mod_time, _mod_date,
-             crc_expected, compressed_size, uncompressed_size,
-             name_len, extra_len) = struct.unpack("<HHHHHIIIHH", fixed)
-
-            name_bytes = b""
-            try:
-                name_bytes = (_read_exact_header_bytes(
-                    fp, name_len, "文件名", header_offset)
-                    if name_len else b"")
-                extra_bytes = (_read_exact_header_bytes(
-                    fp, extra_len, "额外字段", header_offset)
-                    if extra_len else b"")
-            except TruncatedArchive as exc:
-                name = _decode_name(name_bytes, flags)
-                rec = EntryRecord(
-                    index=len(entries), name=name,
-                    header_offset=header_offset, data_offset=fp.tell(),
-                    compression=METHOD_NAMES.get(method, f"method_{method}"),
-                    method=method, flags=flags,
-                    encrypted=bool(flags & FLAG_ENCRYPTED),
-                    utf8_name=bool(flags & FLAG_UTF8_NAMES),
-                    zip64=(compressed_size == ZIP64_SENTINEL
-                           or uncompressed_size == ZIP64_SENTINEL),
-                    crc_expected=crc_expected,
-                    compressed_size=compressed_size,
-                    uncompressed_size=uncompressed_size,
-                    verification="truncated_header", detail=exc.message,
-                )
-                entries.append(rec)
-                stop = stopped("truncated_header", header_offset, fp.tell(),
-                                exc.message)
-                break
-
-            data_offset = fp.tell()
+        name_bytes = b""
+        try:
+            name_bytes = (_read_exact_header_bytes(
+                fp, name_len, "文件名", header_offset)
+                if name_len else b"")
+            extra_bytes = (_read_exact_header_bytes(
+                fp, extra_len, "额外字段", header_offset)
+                if extra_len else b"")
+        except TruncatedArchive as exc:
             name = _decode_name(name_bytes, flags)
-            is_encrypted = bool(flags & FLAG_ENCRYPTED)
-            has_descriptor = bool(flags & FLAG_DATA_DESCRIPTOR)
-            # 约定仅支持非 ZIP64：32 位尺寸字段出现 0xFFFFFFFF 哨兵即 ZIP64
-            is_zip64 = (compressed_size == ZIP64_SENTINEL
-                        or uncompressed_size == ZIP64_SENTINEL)
-
             rec = EntryRecord(
-                index=len(entries), name=name, header_offset=header_offset,
-                data_offset=data_offset,
+                index=len(entries), name=name,
+                header_offset=header_offset, data_offset=fp.tell(),
                 compression=METHOD_NAMES.get(method, f"method_{method}"),
-                method=method, flags=flags, encrypted=is_encrypted,
-                utf8_name=bool(flags & FLAG_UTF8_NAMES), zip64=is_zip64,
-                crc_expected=crc_expected, compressed_size=compressed_size,
+                method=method, flags=flags,
+                encrypted=bool(flags & FLAG_ENCRYPTED),
+                utf8_name=bool(flags & FLAG_UTF8_NAMES),
+                zip64=(compressed_size == ZIP64_SENTINEL
+                       or uncompressed_size == ZIP64_SENTINEL),
+                crc_expected=crc_expected,
+                compressed_size=compressed_size,
                 uncompressed_size=uncompressed_size,
+                verification="truncated_header", detail=exc.message,
             )
             entries.append(rec)
+            stop = stopped("truncated_header", header_offset, fp.tell(),
+                            exc.message)
+            break
 
-            # ---- 超出支持范围 / 无法定界的分类 ---------------------------
-            if is_zip64:
-                rec.verification = "unsupported_zip64"
-                rec.detail = REASON_ZH["unsupported_zip64"]
-                stop = stopped(
-                    "unsupported_zip64", header_offset, data_offset,
-                    f"偏移 {header_offset} 的条目 {name!r} 为 ZIP64"
-                    "（尺寸字段为 0xFFFFFFFF 哨兵），按约定不支持，扫描停止。")
-                break
+        data_offset = fp.tell()
+        name = _decode_name(name_bytes, flags)
+        is_encrypted = bool(flags & FLAG_ENCRYPTED)
+        has_descriptor = bool(flags & FLAG_DATA_DESCRIPTOR)
+        # 约定仅支持非 ZIP64：32 位尺寸字段出现 0xFFFFFFFF 哨兵即 ZIP64
+        is_zip64 = (compressed_size == ZIP64_SENTINEL
+                    or uncompressed_size == ZIP64_SENTINEL)
 
-            if has_descriptor:
-                rec.verification = "unsupported_data_descriptor"
-                rec.detail = REASON_ZH["unsupported_data_descriptor"]
-                stop = stopped(
-                    "unsupported_data_descriptor", header_offset, data_offset,
-                    f"偏移 {header_offset} 的条目 {name!r} 设置了 bit 3"
-                    "（数据描述符），本地头内 CRC/尺寸非权威，不符合仅支持"
-                    "“头带大小和 CRC32”的约定，扫描停止。")
-                break
+        rec = EntryRecord(
+            index=len(entries), name=name, header_offset=header_offset,
+            data_offset=data_offset,
+            compression=METHOD_NAMES.get(method, f"method_{method}"),
+            method=method, flags=flags, encrypted=is_encrypted,
+            utf8_name=bool(flags & FLAG_UTF8_NAMES), zip64=is_zip64,
+            crc_expected=crc_expected, compressed_size=compressed_size,
+            uncompressed_size=uncompressed_size,
+        )
+        entries.append(rec)
 
-            if is_encrypted:
-                rec.verification = "unsupported_encrypted"
-                rec.detail = (REASON_ZH["unsupported_encrypted"]
-                              + "；已按头内压缩尺寸跳过该条目并继续。")
-                try:
-                    _discard_data(fp, compressed_size, rec, chunk_size)
-                except TruncatedArchive as exc:
-                    rec.verification = "truncated_data"
-                    rec.detail = exc.message
-                    stop = stopped("truncated_data", header_offset, fp.tell(),
-                                   exc.message)
-                    break
-                # 显式对齐到下一条目边界（与读取结束位置一致，双保险）
-                fp.seek(data_offset + compressed_size)
-                last_complete_offset = data_offset + compressed_size
-                continue
+        # ---- 超出支持范围 / 无法定界的分类 ---------------------------
+        if is_zip64:
+            rec.verification = "unsupported_zip64"
+            rec.detail = REASON_ZH["unsupported_zip64"]
+            stop = stopped(
+                "unsupported_zip64", header_offset, data_offset,
+                f"偏移 {header_offset} 的条目 {name!r} 为 ZIP64"
+                "（尺寸字段为 0xFFFFFFFF 哨兵），按约定不支持，扫描停止。")
+            break
 
-            if method not in (METHOD_STORED, METHOD_DEFLATE):
-                rec.verification = "unsupported_method"
-                rec.detail = (f"压缩方式 {method}（{rec.compression}）不在"
-                              " Stored/Deflate 支持范围；已按头内压缩尺寸跳过"
-                              "该条目并继续。")
-                try:
-                    _discard_data(fp, compressed_size, rec, chunk_size)
-                except TruncatedArchive as exc:
-                    rec.verification = "truncated_data"
-                    rec.detail = exc.message
-                    stop = stopped("truncated_data", header_offset, fp.tell(),
-                                   exc.message)
-                    break
-                fp.seek(data_offset + compressed_size)
-                last_complete_offset = data_offset + compressed_size
-                continue
+        if has_descriptor:
+            rec.verification = "unsupported_data_descriptor"
+            rec.detail = REASON_ZH["unsupported_data_descriptor"]
+            stop = stopped(
+                "unsupported_data_descriptor", header_offset, data_offset,
+                f"偏移 {header_offset} 的条目 {name!r} 设置了 bit 3"
+                "（数据描述符），本地头内 CRC/尺寸非权威，不符合仅支持"
+                "“头带大小和 CRC32”的约定，扫描停止。")
+            break
 
-            # ---- 受支持条目：流式核验 -----------------------------------
+        if is_encrypted:
+            rec.verification = "unsupported_encrypted"
+            rec.detail = (REASON_ZH["unsupported_encrypted"]
+                          + "；已按头内压缩尺寸跳过该条目并继续。")
             try:
-                _verify_supported_data(fp, rec, chunk_size)
+                _discard_data(fp, compressed_size, rec, chunk_size)
             except TruncatedArchive as exc:
                 rec.verification = "truncated_data"
                 rec.detail = exc.message
                 stop = stopped("truncated_data", header_offset, fp.tell(),
                                exc.message)
                 break
-
-            # 数据按声明尺寸定界。注意：Deflate 解压若在中途报错，核验函数会
-            # 提前返回且读指针可能停在数据中部；这里必须按头内尺寸 seek 到
-            # 下一条目边界，否则会把后续压缩字节误判成坏签名而提前停止。
-            # CRC/解压失败只代表该页损坏，边界仍确定，应继续扫描后续条目。
+            # 显式对齐到下一条目边界（与读取结束位置一致，双保险）
             fp.seek(data_offset + compressed_size)
             last_complete_offset = data_offset + compressed_size
+            continue
+
+        if method not in (METHOD_STORED, METHOD_DEFLATE):
+            rec.verification = "unsupported_method"
+            rec.detail = (f"压缩方式 {method}（{rec.compression}）不在"
+                          " Stored/Deflate 支持范围；已按头内压缩尺寸跳过"
+                          "该条目并继续。")
+            try:
+                _discard_data(fp, compressed_size, rec, chunk_size)
+            except TruncatedArchive as exc:
+                rec.verification = "truncated_data"
+                rec.detail = exc.message
+                stop = stopped("truncated_data", header_offset, fp.tell(),
+                               exc.message)
+                break
+            fp.seek(data_offset + compressed_size)
+            last_complete_offset = data_offset + compressed_size
+            continue
+
+        # ---- 受支持条目：流式核验 -----------------------------------
+        try:
+            _verify_supported_data(fp, rec, chunk_size)
+        except TruncatedArchive as exc:
+            rec.verification = "truncated_data"
+            rec.detail = exc.message
+            stop = stopped("truncated_data", header_offset, fp.tell(),
+                           exc.message)
+            break
+
+        # 数据按声明尺寸定界。注意：Deflate 解压若在中途报错，核验函数会
+        # 提前返回且读指针可能停在数据中部；这里必须按头内尺寸 seek 到
+        # 下一条目边界，否则会把后续压缩字节误判成坏签名而提前停止。
+        # CRC/解压失败只代表该页损坏，边界仍确定，应继续扫描后续条目。
+        fp.seek(data_offset + compressed_size)
+        last_complete_offset = data_offset + compressed_size
 
     assert stop is not None
-    return ScanReport(path=path, file_size=file_size, entries=entries,
-                      stop=stop)
+    return ScanReport(path=path_label, file_size=file_size,
+                      entries=entries, stop=stop)
+
+
+def scan_archive(path: str | os.PathLike[str],
+                 chunk_size: int = DEFAULT_CHUNK_SIZE) -> ScanReport:
+    """顺序扫描 ZIP 本地文件头并核验所有受支持条目（文件路径入口）。"""
+    path = os.fspath(path)
+    file_size = os.path.getsize(path)
+    with open(path, "rb") as fp:
+        return scan_stream(fp, file_size, chunk_size, path_label=path)
 
 
 # ---- 流式写新 ZIP（输出包） -------------------------------------------------
@@ -745,58 +890,126 @@ def write_empty_zip(path: str | os.PathLike[str]) -> None:
         pass
 
 
-def build_recovered_zip(input_path: str | os.PathLike[str],
+def _extract_record_into(src: BinaryIO, rec: EntryRecord,
+                         sink: "_EntrySink", chunk_size: int) -> None:
+    """把一条已核验记录的数据从源流传出（Stored 原样 / Deflate 增量解压）
+    并写入输出 sink；全程分块，不持有整页。调用前/内部按 data_offset 定位。"""
+    src.seek(rec.data_offset)
+    remaining = rec.compressed_size
+    if rec.method == METHOD_STORED:
+        while remaining > 0:
+            chunk = src.read(min(chunk_size, remaining))
+            if not chunk:
+                raise RecoveryError(
+                    f"抽取 {rec.name!r} 时意外 EOF（偏移 {rec.data_offset}）")
+            sink.write(chunk)
+            remaining -= len(chunk)
+        return
+
+    if rec.method == METHOD_DEFLATE:
+        decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+        while remaining > 0:
+            chunk = src.read(min(chunk_size, remaining))
+            if not chunk:
+                raise RecoveryError(
+                    f"抽取 {rec.name!r} 时意外 EOF（偏移 {rec.data_offset}）")
+            plain = decompressor.decompress(chunk)
+            if plain:
+                sink.write(plain)
+            remaining -= len(chunk)
+        tail = decompressor.flush()
+        if tail:
+            sink.write(tail)
+        return
+
+    raise RecoveryError(
+        f"条目 {rec.name!r} 方法 {rec.method} 不受支持，无法重新打包")
+
+
+def _cross_check_sink(rec: EntryRecord, sink: "_EntrySink") -> None:
+    # 输出流增量计算的 CRC/尺寸必须与首遍核验一致，否则视为内部错误
+    if sink.crc != rec.crc_expected or sink.size != rec.uncompressed_size:
+        raise RecoveryError(
+            f"重打包 {rec.name!r} 交叉校验失败：输出 "
+            f"crc={sink.crc:08x} size={sink.size}，"
+            f"原核验 crc={rec.crc_expected:08x} "
+            f"size={rec.uncompressed_size}")
+
+
+def build_recovered_zip(input_path: str | os.PathLike[str] | BinaryIO,
                         items: list[tuple[str, EntryRecord]],
                         output_path: str | os.PathLike[str],
                         chunk_size: int = DEFAULT_CHUNK_SIZE) -> None:
     """按 (输出条目名, 已核验记录) 列表从原包二次顺序抽取并打包。
 
-    第二遍扫描只 seek 到各记录的数据偏移，分块读取/解压后直接写入输出
-    ZIP；不在内存中持有整页。
+    第二遍抽取只 seek 到各记录的数据偏移，分块读取/解压后直接写入输出
+    ZIP；不在内存中持有整页。``input_path`` 可以是路径或已打开的可 seek
+    二进制流（续传时传 :class:`ConcatReader`）。
     """
-    input_path = os.fspath(input_path)
     output_path = os.fspath(output_path)
-    with open(input_path, "rb") as src, StreamingZipWriter(output_path) as out:
+    if isinstance(input_path, (str, os.PathLike)):
+        src_cm = open(os.fspath(input_path), "rb")
+    else:
+        src_cm = nullcontext(input_path)
+    with src_cm as src, StreamingZipWriter(output_path) as out:
         for zip_name, rec in items:
-            src.seek(rec.data_offset)
             with out.entry(zip_name) as sink:
-                remaining = rec.compressed_size
-                if rec.method == METHOD_STORED:
-                    while remaining > 0:
-                        chunk = src.read(min(chunk_size, remaining))
-                        if not chunk:
-                            raise RecoveryError(
-                                f"抽取 {rec.name!r} 时意外 EOF（偏移 "
-                                f"{rec.data_offset}）")
-                        sink.write(chunk)
-                        remaining -= len(chunk)
-                elif rec.method == METHOD_DEFLATE:
-                    decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
-                    while remaining > 0:
-                        chunk = src.read(min(chunk_size, remaining))
-                        if not chunk:
-                            raise RecoveryError(
-                                f"抽取 {rec.name!r} 时意外 EOF（偏移 "
-                                f"{rec.data_offset}）")
-                        plain = decompressor.decompress(chunk)
-                        if plain:
-                            sink.write(plain)
-                        remaining -= len(chunk)
-                    tail = decompressor.flush()
-                    if tail:
-                        sink.write(tail)
-                else:
-                    raise RecoveryError(
-                        f"条目 {rec.name!r} 方法 {rec.method} 不受支持，"
-                        "无法重新打包")
-            # 输出流增量计算的 CRC/尺寸必须与首遍核验一致，否则视为内部错误
-            if sink.crc != rec.crc_expected or sink.size != rec.uncompressed_size:
-                raise RecoveryError(
-                    f"重打包 {rec.name!r} 交叉校验失败：输出 "
-                    f"crc={sink.crc:08x} size={sink.size}，"
-                    f"原核验 crc={rec.crc_expected:08x} "
-                    f"size={rec.uncompressed_size}")
+                _extract_record_into(src, rec, sink, chunk_size)
+            _cross_check_sink(rec, sink)
     # 交叉校验：用 zipfile 无关的轻量方式重读输出头? 交给自测/HTTP 下载校验。
+
+
+def build_resumed_recovered_zip(
+        concat_src: BinaryIO,
+        tasks: list[tuple[str, EntryRecord, str]],
+        output_path: str | os.PathLike[str],
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        *,
+        old_recovered: Optional[list[dict]] = None,
+        old_zip: Optional[zipfile.ZipFile] = None,
+        resume_start_offset: int = 0) -> None:
+    """续传场景的结果打包。
+
+    ``tasks`` 为 ``(输出条目名, 合并报告中的记录, 预期页名)`` 列表。
+    对**沿用旧任务的前缀已恢复页**（记录头偏移 < 续扫起点且旧结果的
+    recovered 中存在同名页），直接从旧任务 ``recovered.zip`` 流式拷贝
+    已校验的页内容——旧包中已验完条目的正文在续传时不再被扫描/抽取重读；
+    边界条目与尾段新条目则从拼接流按记录抽取/解压。所有条目仍做
+    CRC/尺寸交叉校验。
+    """
+    output_path = os.fspath(output_path)
+    old_by_name = {p["name"]: p for p in (old_recovered or [])}
+    reused = 0
+    extracted = 0
+    with StreamingZipWriter(output_path) as out:
+        for zip_name, rec, expected_name in tasks:
+            old_page = old_by_name.get(expected_name)
+            can_reuse = (
+                old_zip is not None and old_page is not None
+                and rec.header_offset < resume_start_offset
+                and old_page.get("zip_entry") == zip_name
+            )
+            copied_from_old = False
+            with out.entry(zip_name) as sink:
+                if can_reuse:
+                    old_entry_name = old_page["zip_entry"]
+                    try:
+                        with old_zip.open(old_entry_name) as old_src:
+                            while True:
+                                chunk = old_src.read(chunk_size)
+                                if not chunk:
+                                    break
+                                sink.write(chunk)
+                        copied_from_old = True
+                        reused += 1
+                    except (KeyError, zipfile.BadZipFile, OSError):
+                        # 旧恢复包缺条目/不可读时回退到拼接流抽取
+                        copied_from_old = False
+                if not copied_from_old:
+                    _extract_record_into(concat_src, rec, sink, chunk_size)
+                    extracted += 1
+            _cross_check_sink(rec, sink)
+    return reused, extracted
 
 
 # ---- 决策与高层编排 ----------------------------------------------------------
@@ -940,3 +1153,180 @@ def recover_package(input_path: str | os.PathLike[str],
             "stop_reason": report.stop.reason,
         },
     }
+
+
+# ---- 续传：旧任务前缀 + 新到尾段，等价于拼接整包恢复 -------------------------
+
+def record_from_dict(d: dict) -> EntryRecord:
+    """把 result.json 中的条目字典还原为 EntryRecord（忽略 hex 等附加字段）。"""
+    fields = {f.name for f in dataclasses.fields(EntryRecord)}
+    return EntryRecord(**{k: v for k, v in d.items() if k in fields})
+
+
+def validate_resume_offset(old_result: dict, old_input_path, offset) -> int:
+    """校验续传偏移必须恰好等于旧原包实际字节数，返回旧包大小。"""
+    old_size = os.path.getsize(os.fspath(old_input_path))
+    old_archive_size: Optional[int] = None
+    archive = old_result.get("archive") if isinstance(old_result, dict) else None
+    if isinstance(archive, dict) and isinstance(archive.get("size"), int):
+        old_archive_size = archive["size"]
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ResumeOffsetMismatch(
+            offset if isinstance(offset, int) else -1, old_size,
+            old_archive_size)
+    if offset != old_size:
+        raise ResumeOffsetMismatch(offset, old_size, old_archive_size)
+    return old_size
+
+
+def continue_resume_scan(reader: ConcatReader, file_size: int,
+                         old_result: dict,
+                         chunk_size: int = DEFAULT_CHUNK_SIZE
+                         ) -> tuple[ScanReport, int]:
+    """从旧报告的 ``stop_offset`` 继续扫描拼接流。
+
+    旧任务中严格位于停止边界之前的条目作为种子直接沿用其核验结论；
+    恰好在 ``stop_offset`` 的边界条目（截在签名/头/正文）丢弃旧的
+    未完成记录，由本次续扫在拼接流上重新解析与核验。返回
+    ``(合并报告, 续扫起点)``。
+    """
+    old_entries = [record_from_dict(d) for d in old_result.get("entries", [])]
+    old_stop = old_result.get("scan") or {}
+    start = int(old_stop.get("stop_offset", 0))
+    last_complete = int(old_stop.get("last_complete_offset", start))
+    if start < 0 or start > file_size:
+        raise RecoveryError(
+            f"旧任务扫描停止偏移 {start} 越界（拼接包大小 {file_size}）")
+    prefix = [e for e in old_entries if e.header_offset < start]
+    report = scan_stream(
+        reader, file_size, chunk_size,
+        seed_entries=prefix, start_offset=start,
+        initial_last_complete_offset=last_complete,
+        path_label="<resumed-concatenated>")
+    return report, start
+
+
+def resume_package(*, old_result: dict, old_input_path, tail, offset: int,
+                   output_zip_path: str | os.PathLike[str],
+                   old_recovered_zip_path: str | os.PathLike[str] | None = None,
+                   chunk_size: int = DEFAULT_CHUNK_SIZE) -> dict:
+    """续传恢复编排，返回与 :func:`recover_package` 同构的报告（另含
+    ``resume`` 血缘块）。
+
+    语义保证
+    --------
+    * ``offset`` 必须等于旧原包字节数，否则抛 :class:`ResumeOffsetMismatch`；
+    * 预期页名完全沿用旧任务 ``expected_pages``；
+    * 扫描/决策在 ``旧包 + 尾段`` 的逻辑拼接流上进行，合并后的恢复页内容、
+      补扫清单与停止偏移与对拼接整包直接调用 :func:`recover_package` 一致；
+    * 旧包中已验完条目的正文不会在续传扫描中被重读（只复用旧报告记录），
+      未变的前缀恢复页直接复用旧 ``recovered.zip`` 的已校验内容；
+    * 本函数只读旧任务目录，绝不修改旧 ``result.json`` / ``recovered.zip``。
+    """
+    expected = normalize_expected_pages(old_result.get("expected_pages", []))
+    if not expected:
+        raise RecoveryError("旧任务结果中没有预期页名，无法沿用旧预期页续传。")
+
+    old_size = validate_resume_offset(old_result, old_input_path, offset)
+    output_zip_path = os.fspath(output_zip_path)
+
+    old_zip_handle: Optional[zipfile.ZipFile] = None
+    if old_recovered_zip_path is not None and \
+            os.path.isfile(os.fspath(old_recovered_zip_path)):
+        try:
+            old_zip_handle = zipfile.ZipFile(
+                os.fspath(old_recovered_zip_path), "r")
+        except (zipfile.BadZipFile, OSError):
+            old_zip_handle = None
+
+    try:
+        with ConcatReader([old_input_path, tail]) as reader:
+            total_size = reader.total_size
+            tail_size = total_size - old_size
+            report, resume_start = continue_resume_scan(
+                reader, total_size, old_result, chunk_size)
+            decisions = decide_expected(report, expected)
+
+            recovered: list[dict] = []
+            rescan_list: list[dict] = []
+            tasks: list[tuple[str, EntryRecord, str]] = []
+
+            for d in decisions:
+                if d["decision"] == "recover":
+                    rec: EntryRecord = d["entry"]
+                    zip_name = sanitize_zip_entry_name(d["name"])
+                    tasks.append((zip_name, rec, d["name"]))
+                    page_size = (rec.uncompressed_size_actual
+                                 if rec.uncompressed_size_actual is not None
+                                 else rec.uncompressed_size)
+                    page_crc = (rec.crc_actual if rec.crc_actual is not None
+                                else rec.crc_expected)
+                    recovered.append({
+                        "name": d["name"],
+                        "zip_entry": zip_name,
+                        "size": page_size,
+                        "crc32": f"{page_crc:08x}",
+                        "source_name": rec.name,
+                        "source_header_offset": rec.header_offset,
+                        "source_data_offset": rec.data_offset,
+                        "compression": rec.compression,
+                    })
+                else:
+                    rescan_list.append({
+                        "name": d["name"],
+                        "reason": d["reason"],
+                        "reason_zh": d["reason_zh"],
+                        "message": d["message"],
+                        "occurrences": d["occurrences"],
+                    })
+
+            if tasks:
+                reused, extracted = build_resumed_recovered_zip(
+                    reader, tasks, output_zip_path, chunk_size,
+                    old_recovered=old_result.get("recovered") or [],
+                    old_zip=old_zip_handle,
+                    resume_start_offset=resume_start)
+            else:
+                write_empty_zip(output_zip_path)
+                reused, extracted = 0, 0
+
+            reader.seek(0)
+            concat_sha = hashlib.sha256()
+            while True:
+                chunk = reader.read(chunk_size)
+                if not chunk:
+                    break
+                concat_sha.update(chunk)
+
+        prefix_reused = sum(
+            1 for e in report.entries if e.header_offset < resume_start)
+        return {
+            "expected_pages": expected,
+            "scan": report.stop.to_dict(),
+            "entries": [e.to_dict() for e in report.entries],
+            "recovered": recovered,
+            "rescan_list": rescan_list,
+            "summary": {
+                "expected": len(expected),
+                "recovered": len(recovered),
+                "rescan": len(rescan_list),
+                "entries_scanned": len(report.entries),
+                "scan_status": report.stop.status,
+                "stop_reason": report.stop.reason,
+            },
+            "resume": {
+                "source_job_id": old_result.get("job_id"),
+                "offset": offset,
+                "tail_size": tail_size,
+                "old_archive_size": old_size,
+                "concatenated_size": total_size,
+                "scan_resume_offset": resume_start,
+                "concat_sha256": concat_sha.hexdigest(),
+                "prefix_entries_reused": prefix_reused,
+                "pages_reused_from_old_zip": reused,
+                "pages_extracted_from_concat": extracted,
+            },
+        }
+    finally:
+        if old_zip_handle is not None:
+            old_zip_handle.close()

@@ -4,6 +4,8 @@
 *.py[cod]
 .pytest_cache/
 demo-output/
+demo-output-sh/
+demo-output-resume/
 data/*
 !data/.gitkeep
 *.tmp
